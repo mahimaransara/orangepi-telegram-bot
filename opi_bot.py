@@ -1,0 +1,557 @@
+#!/usr/bin/env python3
+import os, re, json, time, html, signal, threading, subprocess, urllib.request, urllib.parse
+import psutil
+import opi_shell
+import npu_find
+
+TOKEN = os.environ["BOT_TOKEN"]
+CHAT_ID = int(os.environ["CHAT_ID"])
+API = f"https://api.telegram.org/bot{TOKEN}/"
+SERVICES = ["jellyfin", "smbd", "tailscaled", "nginx", "ssh", "docker"]
+CONFIRM_SECONDS = 60
+ACTION_SECONDS = 300
+TASK_TIMEOUT = 1800
+
+# ---- what the bot may control (edit these lists to add / remove) ----
+UNITS = {"ssh": "SSH", "smbd": "SMB (NAS)", "jellyfin": "Jellyfin",
+         "tailscaled": "Tailscale", "oled-dashboard": "OLED"}
+CONTAINERS = {"immich_server": "Immich", "adguardhome": "AdGuard",
+              "uptime-kuma": "Uptime Kuma", "openclaw-openclaw-gateway-1": "OpenClaw",
+              "nextcloud": "Nextcloud", "vaultwarden": "Vaultwarden",
+              "searxng": "SearXNG", "scrutiny": "Scrutiny"}
+WARN = {
+    "ssh": "SSH off කළාම terminal එකෙන් login වෙන්න බෑ. Bot එකෙන් ආපහු on කරන්න පුළුවන්, board එක restart කළොත් ඉබේම on වෙනවා.",
+    "tailscaled": "Tailscale off කළාම VPN, SSH, Immich app එක එළියේ ඉඳන් වැඩ කරන්නේ නෑ. Bot එක දිගටම වැඩ කරනවා.",
+    "vaultwarden": "Vaultwarden off කළාම password sync/login වැඩ නෑ (app එකේ cache එකෙන් කියවන්න පුළුවන්, අලුතින් save කරන්න බෑ).",
+    "nextcloud": "Nextcloud off කළාම files, calendar සහ public link (Funnel) වැඩ කරන්නේ නෑ.",
+    "adguardhome": "AdGuard off කළාම Tailscale DNS පාවිච්චි කරන devices වල websites load නොවෙන්න පුළුවන්.",
+}
+TASKS = {
+    "backup":  ("💾 Backup export now", "/usr/local/bin/opi-export.sh"),
+    "updates": ("📦 Check updates", "apt-get update -qq && apt list --upgradable 2>/dev/null | tail -n +2"),
+    "top":     ("📊 Top processes", "ps -eo pid,comm,%cpu,%mem --sort=-%cpu | head -n 11"),
+    "ping":    ("🏓 Ping test", "ping -c 4 1.1.1.1"),
+    "errors":  ("📜 Recent errors", "journalctl -p err -n 20 --no-pager -o short"),
+    "dclean":  ("🧹 Docker cleanup", "docker image prune -f"),
+}
+RUNNING = {}
+
+
+def api(method, **params):
+    data = urllib.parse.urlencode(params).encode()
+    with urllib.request.urlopen(API + method, data, timeout=70) as r:
+        return json.loads(r.read())
+
+
+def send(text, kb=None):
+    p = {"chat_id": CHAT_ID, "text": text, "parse_mode": "HTML"}
+    if kb:
+        p["reply_markup"] = json.dumps(kb)
+    api("sendMessage", **p)
+
+
+def sh(cmd, timeout=10):
+    try:
+        return subprocess.run(cmd, shell=True, capture_output=True,
+                              text=True, timeout=timeout).stdout.strip()
+    except Exception:
+        return ""
+
+
+def run_list(cmd, timeout=90):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, (r.stdout + r.stderr).strip()
+    except Exception as e:
+        return 1, str(e)
+
+
+def esc(s):
+    return html.escape(s)
+
+
+def bar(p, n=10):
+    f = round(min(p, 100) / 100 * n)
+    return "█" * f + "░" * (n - f)
+
+
+def btn(text, data):
+    return {"text": text, "callback_data": data}
+
+
+def get_temp():
+    best = 0.0
+    for z in range(10):
+        try:
+            with open(f"/sys/class/thermal/thermal_zone{z}/temp") as f:
+                best = max(best, int(f.read()) / 1000)
+        except Exception:
+            pass
+    return best
+
+
+def uptime():
+    s = int(time.time() - psutil.boot_time())
+    return f"{s//86400}d {s%86400//3600}h {s%3600//60}m"
+
+
+def temp_text():
+    t = get_temp()
+    icon = "🟢" if t < 60 else "🟡" if t < 75 else "🔴"
+    return f"🌡 <b>Temperature:</b> {icon} {t:.1f}°C"
+
+
+def disk_text():
+    lines, seen = ["💾 <b>Storage</b>", "<pre>"], set()
+    for p in psutil.disk_partitions():
+        if p.device in seen or p.mountpoint.startswith(("/var/lib/docker", "/snap")):
+            continue
+        seen.add(p.device)
+        try:
+            u = psutil.disk_usage(p.mountpoint)
+        except Exception:
+            continue
+        name = p.mountpoint if len(p.mountpoint) <= 14 else "…" + p.mountpoint[-13:]
+        lines.append(f"{name:<14} {bar(u.percent)} {u.percent:4.0f}%  "
+                     f"{u.used/1e9:.0f}/{u.total/1e9:.0f}G")
+    lines.append("</pre>")
+    return "\n".join(lines)
+
+
+def services_text():
+    lines = ["⚙️ <b>Services</b>"]
+    for s in SERVICES:
+        ok = sh(f"systemctl is-active {s}") == "active"
+        lines.append(f"{'✅' if ok else '❌'} {s}")
+    docker = sh("docker ps -a --format '{{.Names}}|{{.Status}}'")
+    if docker:
+        lines.append("\n🐳 <b>Docker</b>")
+        for row in docker.splitlines():
+            name, _, st = row.partition("|")
+            lines.append(f"{'✅' if st.startswith('Up') else '❌'} {name} — {st}")
+    failed = sh("systemctl --failed --no-legend --plain | awk '{print $1}'")
+    if failed:
+        lines.append("\n⚠️ <b>Failed units:</b> " + ", ".join(failed.split()))
+    lines.append("\n👉 Service එකක් on/off කරන්න: /services")
+    return "\n".join(lines)
+
+
+def status_text():
+    vm = psutil.virtual_memory()
+    cpu = psutil.cpu_percent(interval=1)
+    load = os.getloadavg()
+    ts = sh("tailscale ip -4") or "—"
+    return "\n".join([
+        "🍊 <b>Orange Pi 4 Pro — Status</b>",
+        f"⏱ Uptime: {uptime()}",
+        temp_text(),
+        f"<pre>CPU {bar(cpu)} {cpu:4.0f}%\n"
+        f"RAM {bar(vm.percent)} {vm.percent:4.0f}%  "
+        f"{vm.used/1e9:.1f}/{vm.total/1e9:.1f}G\n"
+        f"Swap {bar(psutil.swap_memory().percent)} {psutil.swap_memory().percent:4.0f}%\n"
+        f"Load {load[0]:.2f} {load[1]:.2f} {load[2]:.2f}</pre>",
+        f"🌐 Tailscale: {ts}",
+        net_line(),
+        "",
+        disk_text(),
+        "",
+        services_text(),
+    ])
+
+
+def ports_text():
+    seen, rows = set(), []
+    for l in sh("ss -Htlnup").splitlines():
+        p = l.split()
+        if len(p) < 5:
+            continue
+        addr, _, port = p[4].rpartition(":")
+        m = re.search(r'"([^"]+)"', l)
+        name = m.group(1) if m else "?"
+        key = (p[0], port, name)
+        if key in seen or not port.isdigit():
+            continue
+        seen.add(key)
+        local = addr.strip("[]") in ("127.0.0.1", "::1") or addr.startswith("127.")
+        rows.append((int(port), f"{'🔒' if local else '🌐'} {p[0]:<3} {port:>5}  {name}"))
+    rows.sort()
+    fw = [l for l in sh("ufw status").splitlines() if l.strip() and not l.startswith(("To", "--"))]
+    return ("🔌 <b>Listening ports</b>  (🔒 board එකට විතරයි · 🌐 network එකට)\n<pre>"
+            + esc("\n".join(r for _, r in rows) or "none") + "</pre>\n"
+            + "🛡 <b>Firewall</b>\n<pre>" + esc("\n".join(fw) or "ufw not found") + "</pre>")
+
+
+def net_text():
+    f = sh("vnstat -i wlan0 --oneline").split(";")
+    if len(f) < 11:
+        return "🌐 vnStat තාම data නෑ (install කරලා විනාඩි 5ක් යන්න ඕන)."
+    return (f"🌐 <b>Hotspot data (wlan0)</b>\n<pre>"
+            f"Today : ⬇ {f[3]}  ⬆ {f[4]}  = {f[5]}\n"
+            f"Month : ⬇ {f[8]}  ⬆ {f[9]}  = {f[10]}</pre>")
+
+
+def label_of(kind, name):
+    return (UNITS if kind == "s" else CONTAINERS).get(name)
+
+
+def state(kind, name):
+    if kind == "s":
+        return sh(f"systemctl is-active {name}") or "unknown"
+    return sh("docker inspect -f '{{.State.Status}}' " + name) or "missing"
+
+
+def is_up(st):
+    return st in ("active", "running")
+
+
+def svc_list():
+    items = []
+    for kind, d in (("s", UNITS), ("d", CONTAINERS)):
+        for name, label in d.items():
+            items.append(btn(f"{'🟢' if is_up(state(kind, name)) else '🔴'} {label}",
+                             f"m:{kind}:{name}"))
+    rows = [items[i:i + 2] for i in range(0, len(items), 2)]
+    rows.append([btn("✖ Close", "cancel")])
+    return "⚙️ <b>Services</b> — පාලනය කරන්න ඕන එක තෝරන්න", {"inline_keyboard": rows}
+
+
+def unit_menu(kind, name):
+    st = state(kind, name)
+    up = is_up(st)
+    text = (f"<b>{label_of(kind, name)}</b> ({'service' if kind == 's' else 'docker'})\n"
+            f"State: {'🟢' if up else '🔴'} {st}")
+    if name in WARN:
+        text += f"\n\n⚠️ {WARN[name]}"
+    acts = ([btn("⏹ Stop", f"a:{kind}:{name}:stop"), btn("🔄 Restart", f"a:{kind}:{name}:restart")]
+            if up else [btn("▶ Start", f"a:{kind}:{name}:start")])
+    return text, {"inline_keyboard": [acts, [btn("⬅ Back", "svc")]]}
+
+
+def ssh_menu():
+    return unit_menu("s", "ssh")
+
+
+def run_menu():
+    rows = [[btn(label, f"t:{k}")] for k, (label, _) in TASKS.items()]
+    rows.append([btn("✖ Close", "cancel")])
+    return "▶ <b>Run</b> — run කරන්න ඕන command එක තෝරන්න", {"inline_keyboard": rows}
+
+
+def watch_task(key, p):
+    label = TASKS[key][0]
+    note = ""
+    try:
+        out, _ = p.communicate(timeout=TASK_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGTERM)
+        out, _ = p.communicate()
+        note = " (timeout)"
+    RUNNING.pop(key, None)
+    rc = p.returncode
+    status = "✅ ඉවරයි" if rc == 0 else "⏹ නැවැත්තුවා" if rc < 0 else f"❌ Error (code {rc})"
+    out = (out or "").strip()
+    if len(out) > 3500:
+        out = "…" + out[-3500:]
+    try:
+        send(f"{status}{note}: <b>{label}</b>\n<pre>{esc(out or '(no output)')}</pre>")
+    except Exception:
+        pass
+
+
+def start_task(key):
+    label, cmd = TASKS[key]
+    if key in RUNNING:
+        return f"⏳ <b>{label}</b> දැනටමත් run වෙනවා. නවත්තන්න /stop"
+    p = subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         text=True, start_new_session=True)
+    RUNNING[key] = p
+    threading.Thread(target=watch_task, args=(key, p), daemon=True).start()
+    return f"▶ <b>{label}</b> පටන් ගත්තා. ඉවර වුණාම result එක එවනවා. නවත්තන්න /stop"
+
+
+def stop_menu():
+    if not RUNNING:
+        return "දැනට කිසි command එකක් run වෙන්නේ නෑ."
+    rows = [[btn(f"⏹ {TASKS[k][0]}", f"k:{k}")] for k in RUNNING]
+    rows.append([btn("✖ Close", "cancel")])
+    return "⏹ නවත්තන්න ඕන command එක තෝරන්න", {"inline_keyboard": rows}
+
+
+def stop_task(key):
+    p = RUNNING.get(key)
+    if not p:
+        return "ඒක දැනටමත් ඉවරයි."
+    try:
+        os.killpg(p.pid, signal.SIGTERM)
+    except Exception:
+        pass
+    return f"⏹ <b>{TASKS[key][0]}</b> නවත්තනවා..."
+
+
+ACTIONS = {
+    "reboot": ("🔄", "Restart", "reboot",
+               "Board එක restart වෙනවා. විනාඩි 1-2කින් ආපහු /status යවලා බලන්න."),
+    "shutdown": ("⏻", "Shutdown", "poweroff",
+                 "Board එක off වෙනවා. ආපහු on කරන්න power cable එක ගලවලා ආයෙත් ගහන්න ඕන."),
+}
+
+
+def ask_confirm(action):
+    icon, label, _, _ = ACTIONS[action]
+    kb = {"inline_keyboard": [[btn(f"✅ ඔව්, {label}", f"{action}:yes"), btn("❌ Cancel", "cancel")]]}
+    return (f"{icon} <b>{label}</b> කරන්නද?\n(තත්පර {CONFIRM_SECONDS}ක් ඇතුළත confirm කරන්න)", kb)
+
+
+def help_text():
+    return ("🤖 <b>Commands</b>\n"
+            "/status – full report\n/temp – temperature\n/disk – storage\n"
+            "/wifi – which network / ISP the board is on\n/mem – RAM &amp; swap\n/tailscale – devices online\n/net – hotspot data usage\n/speedtest – internet upload / download speed\n/ports – open ports &amp; firewall\n"
+            "/services – services on / off / restart\n/ssh – SSH on / off\n"
+            "/run – run a saved command\n/stop – stop a running command\n"
+            "/reboot – restart the board\n/shutdown – turn the board off\n/help – this list")
+
+
+# ---- /speedtest : internet (MiFi) speed, runs in a background thread ----
+SPEED_LOCK = threading.Lock()
+
+
+def speedtest_worker():
+    try:
+        r = subprocess.run(["speedtest-cli", "--json", "--secure"],
+                           capture_output=True, text=True, timeout=180)
+        if r.returncode != 0:
+            raise RuntimeError((r.stderr or r.stdout).strip()[-300:] or f"code {r.returncode}")
+        d = json.loads(r.stdout)
+        srv = d.get("server", {})
+        isp = d.get("client", {}).get("isp", "?")
+        msg = (f"🚀 <b>Internet speed</b>\n{net_line()}\n<pre>"
+               f"Ping     : {d.get('ping', 0):.0f} ms\n"
+               f"Download : {d.get('download', 0)/1e6:.2f} Mbps\n"
+               f"Upload   : {d.get('upload', 0)/1e6:.2f} Mbps</pre>\n"
+               f"🏢 ISP: {esc(isp)}\n"
+               f"📍 Server: {esc(srv.get('sponsor', '?'))} ({esc(srv.get('name', '?'))})")
+    except subprocess.TimeoutExpired:
+        msg = "❌ Speed test එක විනාඩි 3කින් ඉවර වුණේ නෑ. ටිකකින් ආයෙත් /speedtest යවන්න."
+    except Exception as e:
+        msg = f"❌ Speed test එක fail වුණා:\n<pre>{esc(str(e))}</pre>"
+    finally:
+        SPEED_LOCK.release()
+    try:
+        send(msg)
+    except Exception:
+        pass
+
+
+def speedtest_start():
+    if not SPEED_LOCK.acquire(blocking=False):
+        return "⏳ Speed test එකක් දැනටමත් run වෙනවා. Result එක එනකම් ඉන්න."
+    threading.Thread(target=speedtest_worker, daemon=True).start()
+    return ("🚀 Speed test පටන් ගත්තා... (තත්පර 30-60ක් යනවා)\n"
+            "⚠️ එක test එකකට data 20-100MB විතර යනවා.")
+
+
+# ---- /wifi /mem /tailscale : quick info shortcuts ----
+def wifi_info():
+    ssid, sig = "", ""
+    for l in sh("nmcli -t -f ACTIVE,SSID,SIGNAL dev wifi").splitlines():
+        if l.startswith("yes:"):
+            _, ssid, sig = (l.split(":") + ["", ""])[:3]
+            break
+    ip = sh("ip -4 -o addr show wlan0 | awk '{print $4}' | cut -d/ -f1")
+    gw = sh("ip -4 route show default dev wlan0 | awk '{print $3}' | head -1")
+    if ip.startswith("172.20.10."):
+        kind = "📱 iPhone hotspot"
+    elif ip.startswith("192.168.100."):
+        kind = "📶 MiFi"
+    elif ip:
+        kind = "🌐 Other Wi-Fi"
+    else:
+        kind = "❌ Wi-Fi නෑ"
+    return ssid or "—", sig, ip or "—", gw or "—", kind
+
+
+def net_line():
+    ssid, _, ip, _, kind = wifi_info()
+    return f"{kind}: {esc(ssid)} ({ip})"
+
+
+def wifi_text():
+    ssid, sig, ip, gw, kind = wifi_info()
+    pub, isp = "—", "—"
+    try:
+        with urllib.request.urlopen("https://ipinfo.io/json", timeout=6) as r:
+            d = json.loads(r.read())
+        pub = d.get("ip", "—")
+        isp = re.sub(r"^AS\d+\s+", "", d.get("org", "—"))
+    except Exception:
+        isp = "❌ Internet නෑ / check කරන්න බැරි වුණා"
+    return ("📶 <b>Network</b>\n"
+            f"{kind}\n<pre>"
+            f"Wi-Fi    : {esc(ssid)}" + (f"  ({sig}%)" if sig else "") + "\n"
+            f"Board IP : {ip}\n"
+            f"Gateway  : {gw}\n"
+            f"Public IP: {esc(pub)}</pre>\n"
+            f"🏢 ISP: {esc(isp)}")
+
+
+def mem_text():
+    vm, sw = psutil.virtual_memory(), psutil.swap_memory()
+    procs = []
+    for p in psutil.process_iter(["name", "memory_info"]):
+        try:
+            procs.append((p.info["memory_info"].rss, p.info["name"]))
+        except Exception:
+            pass
+    procs.sort(reverse=True)
+    top = "\n".join(f"{n[:16]:<16} {r/1e6:6.0f} MB" for r, n in procs[:6])
+    warn = "\n⚠️ RAM අඩුයි, board එක slow වෙන්න පුළුවන්." if vm.available < 500e6 else ""
+    return ("🧠 <b>Memory</b>\n<pre>"
+            f"RAM  {bar(vm.percent)} {vm.percent:4.0f}%  {vm.used/1e9:.1f}/{vm.total/1e9:.1f}G\n"
+            f"Swap {bar(sw.percent)} {sw.percent:4.0f}%  {sw.used/1e9:.1f}/{sw.total/1e9:.1f}G\n"
+            f"Free (available): {vm.available/1e9:.1f}G</pre>"
+            f"\n<b>වැඩිපුරම RAM ගන්න ඒවා</b>\n<pre>{esc(top)}</pre>{warn}")
+
+
+def tailscale_text():
+    try:
+        d = json.loads(sh("tailscale status --json", timeout=10))
+    except Exception:
+        return "❌ Tailscale status ගන්න බැරි වුණා. /services එකෙන් Tailscale on ද බලන්න."
+    me = d.get("Self", {})
+    rows = []
+    for p in d.get("Peer", {}).values():
+        if p.get("HostName") == "funnel-ingress-node":
+            continue
+        ip = (p.get("TailscaleIPs") or ["—"])[0]
+        rows.append(f"{'🟢' if p.get('Online') else '⚫'} {p.get('HostName', '?')[:14]:<14} "
+                    f"{(p.get('OS') or '?'):<8} {ip}")
+    return ("🔐 <b>Tailscale</b>\n"
+            f"Board: {'🟢' if d.get('BackendState') == 'Running' else '🔴'} "
+            f"{(me.get('TailscaleIPs') or ['—'])[0]}\n<pre>"
+            + esc("\n".join(sorted(rows)) or "devices නෑ") + "</pre>\n🟢 online · ⚫ offline")
+
+
+HANDLERS = {"/status": status_text, "/temp": temp_text, "/disk": disk_text,
+            "/net": net_text, "/ports": ports_text, "/services": svc_list, "/ssh": ssh_menu,
+            "/run": run_menu, "/stop": stop_menu, "/speedtest": speedtest_start,
+            "/wifi": wifi_text, "/mem": mem_text, "/tailscale": tailscale_text,
+            "/help": help_text, "/start": help_text,
+            "/reboot": lambda: ask_confirm("reboot"),
+            "/shutdown": lambda: ask_confirm("shutdown")}
+
+
+def on_callback(cq, next_offset):
+    msg = cq.get("message") or {}
+    if msg.get("chat", {}).get("id") != CHAT_ID or cq.get("from", {}).get("id") != CHAT_ID:
+        return
+    try:
+        api("answerCallbackQuery", callback_query_id=cq["id"])
+    except Exception:
+        pass
+
+    def edit(text, kb=None):
+        p = {"chat_id": CHAT_ID, "message_id": msg["message_id"], "text": text,
+             "parse_mode": "HTML"}
+        if kb:
+            p["reply_markup"] = json.dumps(kb)
+        api("editMessageText", **p)
+
+    data = cq.get("data", "")
+    parts = data.split(":")
+    age = time.time() - msg.get("date", 0)
+
+    if data == "cancel":
+        edit("✖ Closed.")
+    elif data == "svc":
+        edit(*svc_list())
+    elif parts[0] in ACTIONS and len(parts) == 2:
+        if age > CONFIRM_SECONDS:
+            edit("⌛ කාලය ඉවරයි. Command එක ආයෙත් යවන්න.")
+            return
+        api("getUpdates", offset=next_offset, timeout=0)
+        icon, label, cmd, note = ACTIONS[parts[0]]
+        edit(f"{icon} <b>{label}</b> වෙනවා...\n{note}")
+        time.sleep(1)
+        subprocess.run(["systemctl", cmd])
+    elif parts[0] in ("m", "a", "d") and len(parts) >= 3:
+        kind, name = parts[1], parts[2]
+        label = label_of(kind, name)
+        if not label:
+            return
+        if parts[0] == "m":
+            edit(*unit_menu(kind, name))
+            return
+        act = parts[3] if len(parts) > 3 else ""
+        if act not in ("start", "stop", "restart"):
+            return
+        if parts[0] == "a" and act != "start":
+            warn = f"\n\n⚠️ {WARN[name]}" if name in WARN else ""
+            edit(f"⚠️ <b>{label}</b> {act} කරන්නද?{warn}",
+                 {"inline_keyboard": [[btn(f"✅ ඔව්, {act}", f"d:{kind}:{name}:{act}"),
+                                       btn("⬅ Back", f"m:{kind}:{name}")]]})
+            return
+        if parts[0] == "d" and age > ACTION_SECONDS:
+            edit("⌛ කාලය ඉවරයි. /services ආයෙත් යවන්න.")
+            return
+        edit(f"⏳ <b>{label}</b> {act}...")
+        cmd = ["systemctl", act, name] if kind == "s" else ["docker", act, name]
+        rc, out = run_list(cmd)
+        result = "✅ හරි" if rc == 0 else f"❌ Error\n<pre>{esc(out[-300:])}</pre>"
+        text, kb = unit_menu(kind, name)
+        edit(f"{result}\n\n{text}", kb)
+    elif parts[0] == "t" and len(parts) == 2 and parts[1] in TASKS:
+        edit(start_task(parts[1]))
+    elif parts[0] == "k" and len(parts) == 2 and parts[1] in TASKS:
+        edit(stop_task(parts[1]))
+
+
+def main():
+    try:
+        api("setMyCommands", commands=json.dumps([
+            {"command": c[1:], "description": d} for c, d in [
+                ("/status", "Full system report"), ("/services", "Services on / off"),
+                ("/ports", "Open ports & firewall"), ("/net", "Hotspot data usage"), ("/speedtest", "Internet speed test"), ("/wifi", "Network & ISP now"), ("/mem", "RAM & swap"), ("/tailscale", "Tailscale devices"),
+                ("/run", "Run a saved command"), ("/stop", "Stop a running command"),
+                ("/ssh", "SSH on / off"), ("/temp", "Temperature"), ("/disk", "Storage usage"),
+                ("/reboot", "Restart the board"), ("/shutdown", "Turn the board off"),
+                ("/find", "Find photos by object (NPU)"), ("/tags", "NPU photo tags"), ("/login", "Root shell login"), ("/logout", "Close root shell"), ("/help", "Command list")]]))
+    except Exception:
+        pass
+    offset = None
+    while True:
+        try:
+            params = {"timeout": 50,
+                      "allowed_updates": json.dumps(["message", "callback_query"])}
+            if offset:
+                params["offset"] = offset
+            for u in api("getUpdates", **params).get("result", []):
+                offset = u["update_id"] + 1
+                try:
+                    if "callback_query" in u:
+                        on_callback(u["callback_query"], offset)
+                        continue
+                    m = u.get("message") or {}
+                    if m.get("chat", {}).get("id") != CHAT_ID:
+                        continue
+                    if npu_find.handle(m, send, api):
+                        continue
+                    if opi_shell.handle(m, send, api):
+                        continue
+                    words = (m.get("text") or "").split()
+                    cmd = words[0].split("@")[0].lower() if words else ""
+                    reply = HANDLERS.get(cmd, help_text)()
+                    if isinstance(reply, tuple):
+                        send(*reply)
+                    elif reply:
+                        send(reply)
+                except Exception as e:
+                    try:
+                        send(f"⚠️ Bot error: {esc(str(e))[:300]}")
+                    except Exception:
+                        pass
+        except Exception:
+            time.sleep(5)
+
+
+if __name__ == "__main__":
+    main()

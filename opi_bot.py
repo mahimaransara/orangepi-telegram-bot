@@ -20,11 +20,11 @@ CONTAINERS = {"immich_server": "Immich", "adguardhome": "AdGuard",
               "nextcloud": "Nextcloud", "vaultwarden": "Vaultwarden",
               "searxng": "SearXNG", "scrutiny": "Scrutiny"}
 WARN = {
-    "ssh": "SSH off කළාම terminal එකෙන් login වෙන්න බෑ. Bot එකෙන් ආපහු on කරන්න පුළුවන්, board එක restart කළොත් ඉබේම on වෙනවා.",
-    "tailscaled": "Tailscale off කළාම VPN, SSH, Immich app එක එළියේ ඉඳන් වැඩ කරන්නේ නෑ. Bot එක දිගටම වැඩ කරනවා.",
-    "vaultwarden": "Vaultwarden off කළාම password sync/login වැඩ නෑ (app එකේ cache එකෙන් කියවන්න පුළුවන්, අලුතින් save කරන්න බෑ).",
-    "nextcloud": "Nextcloud off කළාම files, calendar සහ public link (Funnel) වැඩ කරන්නේ නෑ.",
-    "adguardhome": "AdGuard off කළාම Tailscale DNS පාවිච්චි කරන devices වල websites load නොවෙන්න පුළුවන්.",
+    "ssh": "With SSH off you cannot log in from a terminal. You can turn it back on from the bot, and it starts again automatically if the board restarts.",
+    "tailscaled": "With Tailscale off, the VPN, remote SSH and the Immich app will not work from outside. The bot keeps working.",
+    "vaultwarden": "With Vaultwarden off, password sync and login stop (apps can still read their cache, but cannot save new items).",
+    "nextcloud": "With Nextcloud off, files, calendar and the public link (Funnel) stop working.",
+    "adguardhome": "With AdGuard off, websites may not load on devices that use Tailscale DNS.",
 }
 TASKS = {
     "backup":  ("💾 Backup export now", "/usr/local/bin/opi-export.sh"),
@@ -132,7 +132,7 @@ def services_text():
     failed = sh("systemctl --failed --no-legend --plain | awk '{print $1}'")
     if failed:
         lines.append("\n⚠️ <b>Failed units:</b> " + ", ".join(failed.split()))
-    lines.append("\n👉 Service එකක් on/off කරන්න: /services")
+    lines.append("\n👉 To turn a service on/off: /services")
     return "\n".join(lines)
 
 
@@ -176,7 +176,7 @@ def ports_text():
         rows.append((int(port), f"{'🔒' if local else '🌐'} {p[0]:<3} {port:>5}  {name}"))
     rows.sort()
     fw = [l for l in sh("ufw status").splitlines() if l.strip() and not l.startswith(("To", "--"))]
-    return ("🔌 <b>Listening ports</b>  (🔒 board එකට විතරයි · 🌐 network එකට)\n<pre>"
+    return ("🔌 <b>Listening ports</b>  (🔒 board only · 🌐 network)\n<pre>"
             + esc("\n".join(r for _, r in rows) or "none") + "</pre>\n"
             + "🛡 <b>Firewall</b>\n<pre>" + esc("\n".join(fw) or "ufw not found") + "</pre>")
 
@@ -184,7 +184,7 @@ def ports_text():
 def net_text():
     f = sh("vnstat -i wlan0 --oneline").split(";")
     if len(f) < 11:
-        return "🌐 vnStat තාම data නෑ (install කරලා විනාඩි 5ක් යන්න ඕන)."
+        return "🌐 vnStat has no data yet (allow about 5 minutes after install)."
     return (f"🌐 <b>Hotspot data (wlan0)</b>\n<pre>"
             f"Today : ⬇ {f[3]}  ⬆ {f[4]}  = {f[5]}\n"
             f"Month : ⬇ {f[8]}  ⬆ {f[9]}  = {f[10]}</pre>")
@@ -212,7 +212,7 @@ def svc_list():
                              f"m:{kind}:{name}"))
     rows = [items[i:i + 2] for i in range(0, len(items), 2)]
     rows.append([btn("✖ Close", "cancel")])
-    return "⚙️ <b>Services</b> — පාලනය කරන්න ඕන එක තෝරන්න", {"inline_keyboard": rows}
+    return "⚙️ <b>Services</b> — choose one to manage", {"inline_keyboard": rows}
 
 
 def unit_menu(kind, name):
@@ -234,7 +234,7 @@ def ssh_menu():
 def run_menu():
     rows = [[btn(label, f"t:{k}")] for k, (label, _) in TASKS.items()]
     rows.append([btn("✖ Close", "cancel")])
-    return "▶ <b>Run</b> — run කරන්න ඕන command එක තෝරන්න", {"inline_keyboard": rows}
+    return "▶ <b>Run</b> — choose a command to run", {"inline_keyboard": rows}
 
 
 def watch_task(key, p):
@@ -248,7 +248,7 @@ def watch_task(key, p):
         note = " (timeout)"
     RUNNING.pop(key, None)
     rc = p.returncode
-    status = "✅ ඉවරයි" if rc == 0 else "⏹ නැවැත්තුවා" if rc < 0 else f"❌ Error (code {rc})"
+    status = "✅ Done" if rc == 0 else "⏹ Stopped" if rc < 0 else f"❌ Error (code {rc})"
     out = (out or "").strip()
     if len(out) > 3500:
         out = "…" + out[-3500:]
@@ -261,45 +261,45 @@ def watch_task(key, p):
 def start_task(key):
     label, cmd = TASKS[key]
     if key in RUNNING:
-        return f"⏳ <b>{label}</b> දැනටමත් run වෙනවා. නවත්තන්න /stop"
+        return f"⏳ <b>{label}</b> is already running. To stop it: /stop"
     p = subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                          text=True, start_new_session=True)
     RUNNING[key] = p
     threading.Thread(target=watch_task, args=(key, p), daemon=True).start()
-    return f"▶ <b>{label}</b> පටන් ගත්තා. ඉවර වුණාම result එක එවනවා. නවත්තන්න /stop"
+    return f"▶ <b>{label}</b> started. The result will be sent when it finishes. To stop it: /stop"
 
 
 def stop_menu():
     if not RUNNING:
-        return "දැනට කිසි command එකක් run වෙන්නේ නෑ."
+        return "No command is running right now."
     rows = [[btn(f"⏹ {TASKS[k][0]}", f"k:{k}")] for k in RUNNING]
     rows.append([btn("✖ Close", "cancel")])
-    return "⏹ නවත්තන්න ඕන command එක තෝරන්න", {"inline_keyboard": rows}
+    return "⏹ Choose the command to stop", {"inline_keyboard": rows}
 
 
 def stop_task(key):
     p = RUNNING.get(key)
     if not p:
-        return "ඒක දැනටමත් ඉවරයි."
+        return "That has already finished."
     try:
         os.killpg(p.pid, signal.SIGTERM)
     except Exception:
         pass
-    return f"⏹ <b>{TASKS[key][0]}</b> නවත්තනවා..."
+    return f"⏹ <b>{TASKS[key][0]}</b>: stopping..."
 
 
 ACTIONS = {
     "reboot": ("🔄", "Restart", "reboot",
-               "Board එක restart වෙනවා. විනාඩි 1-2කින් ආපහු /status යවලා බලන්න."),
+               "The board is restarting. Send /status again in 1-2 minutes."),
     "shutdown": ("⏻", "Shutdown", "poweroff",
-                 "Board එක off වෙනවා. ආපහු on කරන්න power cable එක ගලවලා ආයෙත් ගහන්න ඕන."),
+                 "The board is shutting down. To turn it back on, unplug the power cable and plug it in again."),
 }
 
 
 def ask_confirm(action):
     icon, label, _, _ = ACTIONS[action]
-    kb = {"inline_keyboard": [[btn(f"✅ ඔව්, {label}", f"{action}:yes"), btn("❌ Cancel", "cancel")]]}
-    return (f"{icon} <b>{label}</b> කරන්නද?\n(තත්පර {CONFIRM_SECONDS}ක් ඇතුළත confirm කරන්න)", kb)
+    kb = {"inline_keyboard": [[btn(f"✅ Yes, {label}", f"{action}:yes"), btn("❌ Cancel", "cancel")]]}
+    return (f"{icon} <b>{label}</b>: are you sure?\n(confirm within {CONFIRM_SECONDS} seconds)", kb)
 
 
 def help_text():
@@ -331,9 +331,9 @@ def speedtest_worker():
                f"🏢 ISP: {esc(isp)}\n"
                f"📍 Server: {esc(srv.get('sponsor', '?'))} ({esc(srv.get('name', '?'))})")
     except subprocess.TimeoutExpired:
-        msg = "❌ Speed test එක විනාඩි 3කින් ඉවර වුණේ නෑ. ටිකකින් ආයෙත් /speedtest යවන්න."
+        msg = "❌ The speed test did not finish within 3 minutes. Try /speedtest again shortly."
     except Exception as e:
-        msg = f"❌ Speed test එක fail වුණා:\n<pre>{esc(str(e))}</pre>"
+        msg = f"❌ Speed test failed:\n<pre>{esc(str(e))}</pre>"
     finally:
         SPEED_LOCK.release()
     try:
@@ -344,10 +344,10 @@ def speedtest_worker():
 
 def speedtest_start():
     if not SPEED_LOCK.acquire(blocking=False):
-        return "⏳ Speed test එකක් දැනටමත් run වෙනවා. Result එක එනකම් ඉන්න."
+        return "⏳ A speed test is already running. Please wait for the result."
     threading.Thread(target=speedtest_worker, daemon=True).start()
-    return ("🚀 Speed test පටන් ගත්තා... (තත්පර 30-60ක් යනවා)\n"
-            "⚠️ එක test එකකට data 20-100MB විතර යනවා.")
+    return ("🚀 Speed test started... (takes 30-60 seconds)\n"
+            "⚠️ Each test uses about 20-100 MB of data.")
 
 
 # ---- /wifi /mem /tailscale : quick info shortcuts ----
@@ -366,7 +366,7 @@ def wifi_info():
     elif ip:
         kind = "🌐 Other Wi-Fi"
     else:
-        kind = "❌ Wi-Fi නෑ"
+        kind = "❌ No Wi-Fi"
     return ssid or "—", sig, ip or "—", gw or "—", kind
 
 
@@ -384,7 +384,7 @@ def wifi_text():
         pub = d.get("ip", "—")
         isp = re.sub(r"^AS\d+\s+", "", d.get("org", "—"))
     except Exception:
-        isp = "❌ Internet නෑ / check කරන්න බැරි වුණා"
+        isp = "❌ No internet / could not check"
     return ("📶 <b>Network</b>\n"
             f"{kind}\n<pre>"
             f"Wi-Fi    : {esc(ssid)}" + (f"  ({sig}%)" if sig else "") + "\n"
@@ -404,19 +404,19 @@ def mem_text():
             pass
     procs.sort(reverse=True)
     top = "\n".join(f"{n[:16]:<16} {r/1e6:6.0f} MB" for r, n in procs[:6])
-    warn = "\n⚠️ RAM අඩුයි, board එක slow වෙන්න පුළුවන්." if vm.available < 500e6 else ""
+    warn = "\n⚠️ RAM is low; the board may be slow." if vm.available < 500e6 else ""
     return ("🧠 <b>Memory</b>\n<pre>"
             f"RAM  {bar(vm.percent)} {vm.percent:4.0f}%  {vm.used/1e9:.1f}/{vm.total/1e9:.1f}G\n"
             f"Swap {bar(sw.percent)} {sw.percent:4.0f}%  {sw.used/1e9:.1f}/{sw.total/1e9:.1f}G\n"
             f"Free (available): {vm.available/1e9:.1f}G</pre>"
-            f"\n<b>වැඩිපුරම RAM ගන්න ඒවා</b>\n<pre>{esc(top)}</pre>{warn}")
+            f"\n<b>Top RAM users</b>\n<pre>{esc(top)}</pre>{warn}")
 
 
 def tailscale_text():
     try:
         d = json.loads(sh("tailscale status --json", timeout=10))
     except Exception:
-        return "❌ Tailscale status ගන්න බැරි වුණා. /services එකෙන් Tailscale on ද බලන්න."
+        return "❌ Could not get Tailscale status. Check in /services that Tailscale is on."
     me = d.get("Self", {})
     rows = []
     for p in d.get("Peer", {}).values():
@@ -428,7 +428,7 @@ def tailscale_text():
     return ("🔐 <b>Tailscale</b>\n"
             f"Board: {'🟢' if d.get('BackendState') == 'Running' else '🔴'} "
             f"{(me.get('TailscaleIPs') or ['—'])[0]}\n<pre>"
-            + esc("\n".join(sorted(rows)) or "devices නෑ") + "</pre>\n🟢 online · ⚫ offline")
+            + esc("\n".join(sorted(rows)) or "no devices") + "</pre>\n🟢 online · ⚫ offline")
 
 
 HANDLERS = {"/status": status_text, "/temp": temp_text, "/disk": disk_text,
@@ -466,11 +466,11 @@ def on_callback(cq, next_offset):
         edit(*svc_list())
     elif parts[0] in ACTIONS and len(parts) == 2:
         if age > CONFIRM_SECONDS:
-            edit("⌛ කාලය ඉවරයි. Command එක ආයෙත් යවන්න.")
+            edit("⌛ Timed out. Please send the command again.")
             return
         api("getUpdates", offset=next_offset, timeout=0)
         icon, label, cmd, note = ACTIONS[parts[0]]
-        edit(f"{icon} <b>{label}</b> වෙනවා...\n{note}")
+        edit(f"{icon} <b>{label}</b> in progress...\n{note}")
         time.sleep(1)
         subprocess.run(["systemctl", cmd])
     elif parts[0] in ("m", "a", "d") and len(parts) >= 3:
@@ -486,17 +486,17 @@ def on_callback(cq, next_offset):
             return
         if parts[0] == "a" and act != "start":
             warn = f"\n\n⚠️ {WARN[name]}" if name in WARN else ""
-            edit(f"⚠️ <b>{label}</b> {act} කරන්නද?{warn}",
-                 {"inline_keyboard": [[btn(f"✅ ඔව්, {act}", f"d:{kind}:{name}:{act}"),
+            edit(f"⚠️ <b>{label}</b> {act}: are you sure?{warn}",
+                 {"inline_keyboard": [[btn(f"✅ Yes, {act}", f"d:{kind}:{name}:{act}"),
                                        btn("⬅ Back", f"m:{kind}:{name}")]]})
             return
         if parts[0] == "d" and age > ACTION_SECONDS:
-            edit("⌛ කාලය ඉවරයි. /services ආයෙත් යවන්න.")
+            edit("⌛ Timed out. Send /services again.")
             return
         edit(f"⏳ <b>{label}</b> {act}...")
         cmd = ["systemctl", act, name] if kind == "s" else ["docker", act, name]
         rc, out = run_list(cmd)
-        result = "✅ හරි" if rc == 0 else f"❌ Error\n<pre>{esc(out[-300:])}</pre>"
+        result = "✅ Done" if rc == 0 else f"❌ Error\n<pre>{esc(out[-300:])}</pre>"
         text, kb = unit_menu(kind, name)
         edit(f"{result}\n\n{text}", kb)
     elif parts[0] == "t" and len(parts) == 2 and parts[1] in TASKS:

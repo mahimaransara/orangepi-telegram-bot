@@ -29,13 +29,13 @@ def _hash(pw, salt):
 
 def set_password():
     if os.geteuid() != 0:
-        sys.exit("sudo එක්ක run කරන්න.")
+        sys.exit("Run this with sudo.")
     a = getpass.getpass("New bot shell password: ")
     b = getpass.getpass("Again: ")
     if a != b:
-        sys.exit("Passwords දෙක සමාන නෑ.")
+        sys.exit("The two passwords do not match.")
     if len(a) < 10 or a.startswith("/"):
-        sys.exit("අවම අකුරු 10ක් ඕන, '/' එකෙන් පටන් ගන්න බෑ.")
+        sys.exit("Use at least 10 characters, and do not start with '/'.")
     salt = secrets.token_bytes(16)
     old = os.umask(0o077)
     with open(HASH_FILE, "w") as f:
@@ -108,17 +108,17 @@ def handle(m, send, api):
     if S["state"] == "in" and now - S["last"] > IDLE_TIMEOUT:
         S["state"] = "out"
         _log("LOGOUT idle")
-        send("🔒 විනාඩි 10ක් idle නිසා root shell එක logout වුණා.")
+        send("🔒 Root shell logged out after 10 minutes of inactivity.")
 
     if cmd == "/login":
         if now < S["locked_until"]:
-            send(f"⛔ Lock වෙලා. විනාඩි {int((S['locked_until'] - now) / 60) + 1}කින් ආයෙත් try කරන්න.")
+            send(f"⛔ Locked. Try again in {int((S['locked_until'] - now) / 60) + 1} minute(s).")
         elif not os.path.exists(HASH_FILE):
-            send("Password එක තාම හදලා නෑ. Board එකේ run කරන්න:\n"
+            send("No password set yet. On the board run:\n"
                  "<code>sudo python3 /usr/local/bin/opi_shell.py --set-password</code>")
         else:
             S.update(state="pw", last=now)
-            send("🔑 Bot shell password එක යවන්න.\n(ඔයාගේ message එක ඉබේම delete වෙනවා · Cancel: /logout)")
+            send("🔑 Send the bot shell password.\n(Your message is deleted automatically · Cancel: /logout)")
         return True
 
     if cmd == "/logout":
@@ -126,7 +126,7 @@ def handle(m, send, api):
         S["state"] = "out"
         if was == "in":
             _log("LOGOUT")
-        send("🔒 Logout වුණා." if was != "out" else "Login වෙලා නෑ.")
+        send("🔒 Logged out." if was != "out" else "Not logged in.")
         return True
 
     if S["state"] == "pw":
@@ -139,21 +139,21 @@ def handle(m, send, api):
             pass
         if now - S["last"] > PW_WINDOW:
             S["state"] = "out"
-            send("⌛ කාලය ඉවරයි. /login ආයෙත් යවන්න.")
+            send("⌛ Timed out. Send /login again.")
         elif _check(text):
             S.update(state="in", last=now, fails=0, cwd="/root")
             _log("LOGIN ok")
-            send("✅ <b>Root shell open</b>\nCommand එකක් සාමාන්‍ය message එකක් විදිහට යවන්න.\n"
-                 "/kill – run වෙන command එක නවත්තන්න · /logout – ඉවර කරන්න\n"
-                 "⏱ විනාඩි 10ක් idle නම් ඉබේම logout වෙනවා.")
+            send("✅ <b>Root shell open</b>\nSend a command as a normal message.\n"
+                 "/kill – stop the running command · /logout – end the session\n"
+                 "⏱ Logs out automatically after 10 minutes idle.")
         else:
             S["fails"] += 1
             _log("LOGIN failed")
             if S["fails"] >= MAX_TRIES:
                 S.update(locked_until=now + LOCK_SECONDS, fails=0, state="out")
-                send("⛔ වැරදි password 3ක්. විනාඩි 15කට lock කළා.")
+                send("⛔ 3 wrong passwords. Locked for 15 minutes.")
             else:
-                send(f"❌ වැරදියි. තව {MAX_TRIES - S['fails']} පාරක් try කරන්න පුළුවන්.")
+                send(f"❌ Wrong password. {MAX_TRIES - S['fails']} attempt(s) left.")
         return True
 
     if S["state"] == "in":
@@ -161,15 +161,15 @@ def handle(m, send, api):
             p = S["proc"]
             if p and p.poll() is None:
                 os.killpg(p.pid, signal.SIGTERM)
-                send("⏹ නවත්තනවා...")
+                send("⏹ Stopping...")
             else:
-                send("Run වෙන command එකක් නෑ.")
+                send("No command is running.")
             return True
         if cmd.startswith("/"):
             return False                      # normal bot commands keep working
         S["last"] = now
         if S["proc"] and S["proc"].poll() is None:
-            send("⏳ කලින් command එක තාම run වෙනවා. නවත්තන්න /kill")
+            send("⏳ The previous command is still running. To stop it: /kill")
             return True
         _run(text, send)
         return True

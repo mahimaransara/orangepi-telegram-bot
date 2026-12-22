@@ -9,6 +9,9 @@ Runs as a systemd service on Debian 12 (Orange Pi build), Python 3 + `psutil`, n
 | Command | What it does |
 |---|---|
 | `/status` | Full report: CPU, temperature, RAM + swap, disks, uptime, network, Docker containers |
+| `/apps` | Link buttons for every app on the server (works over Tailscale) |
+| `/lab` | Gitea, Grafana, Suricata and honeypot state, with the last 24 hours of alerts |
+| `/tools` | Security, design and study apps: CyberChef, NetAlertX, BentoPDF, ConvertX, Excalidraw, linkding |
 | `/services` | Inline buttons to turn systemd units and Docker containers on/off (with a warning for risky ones such as SSH or Tailscale) |
 | `/ssh` | Turn SSH on/off |
 | `/run`, `/stop` | Run a saved command (backup export, update check, top, ping, error log, Docker cleanup) and stop it |

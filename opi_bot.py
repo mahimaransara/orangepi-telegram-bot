@@ -16,14 +16,22 @@ TASK_TIMEOUT = 1800
 UNITS = {"ssh": "SSH", "smbd": "SMB (NAS)", "jellyfin": "Jellyfin",
          "tailscaled": "Tailscale", "oled-dashboard": "OLED"}
 CONTAINERS = {"immich_server": "Immich", "adguardhome": "AdGuard",
-              "uptime-kuma": "Uptime Kuma", "openclaw-openclaw-gateway-1": "OpenClaw",
+              "uptime-kuma": "Uptime Kuma",
               "nextcloud": "Nextcloud", "vaultwarden": "Vaultwarden",
-              "searxng": "SearXNG", "scrutiny": "Scrutiny"}
+              "searxng": "SearXNG", "scrutiny": "Scrutiny",
+              "gitea": "Gitea", "grafana": "Grafana", "prometheus": "Prometheus",
+              "suricata": "Suricata", "cowrie": "Cowrie",
+              "cyberchef": "CyberChef", "netalertx": "NetAlertX", "bentopdf": "BentoPDF",
+              "convertx": "ConvertX", "excalidraw": "Excalidraw", "linkding": "linkding"}
 WARN = {
     "ssh": "With SSH off you cannot log in from a terminal. You can turn it back on from the bot, and it starts again automatically if the board restarts.",
     "tailscaled": "With Tailscale off, the VPN, remote SSH and the Immich app will not work from outside. The bot keeps working.",
     "vaultwarden": "With Vaultwarden off, password sync and login stop (apps can still read their cache, but cannot save new items).",
     "nextcloud": "With Nextcloud off, files, calendar and the public link (Funnel) stop working.",
+    "gitea": "With Gitea off, git push and the automatic test / build / deploy of hello-opi stop.",
+    "prometheus": "With Prometheus off, Grafana gets no new data.",
+    "netalertx": "With NetAlertX off, new devices on the network are no longer recorded.",
+    "suricata": "With Suricata off, network attacks are no longer detected.",
     "adguardhome": "With AdGuard off, websites may not load on devices that use Tailscale DNS.",
 }
 TASKS = {
@@ -304,7 +312,7 @@ def ask_confirm(action):
 
 def help_text():
     return ("🤖 <b>Commands</b>\n"
-            "/status – full report\n/temp – temperature\n/disk – storage\n"
+            "/apps – open any app (links)\n/lab – Gitea, Grafana &amp; security lab\n/tools – CyberChef, PDF, converter, whiteboard, bookmarks\n/status – full report\n/temp – temperature\n/disk – storage\n"
             "/wifi – which network / ISP the board is on\n/mem – RAM &amp; swap\n/tailscale – devices online\n/net – hotspot data usage\n/speedtest – internet upload / download speed\n/ports – open ports &amp; firewall\n"
             "/services – services on / off / restart\n/ssh – SSH on / off\n"
             "/run – run a saved command\n/stop – stop a running command\n"
@@ -431,7 +439,104 @@ def tailscale_text():
             + esc("\n".join(sorted(rows)) or "no devices") + "</pre>\n🟢 online · ⚫ offline")
 
 
-HANDLERS = {"/status": status_text, "/temp": temp_text, "/disk": disk_text,
+# ---- /apps /lab : links to every app. No passwords are ever shown here. ----
+# button label, container (or systemd unit), url
+APPS = [("☁️ Nextcloud", "nextcloud", "https://{ts}"), ("🖼 Immich", "immich_server", "http://{ip}:2283"),
+        ("🎬 Jellyfin", "jellyfin", "http://{ip}:8096"), ("🔐 Vaultwarden", "vaultwarden", "https://{ts}:8443"),
+        ("🍵 Gitea", "gitea", "http://{ip}:3000/user/login"), ("📊 Grafana", "grafana", "http://{ip}:3002/d/opi-soc-ops"),
+        ("🔎 Search", "searxng", "https://{ts}:8888"), ("🛡 AdGuard", "adguardhome", "http://{ip}:8080"),
+        ("💓 Uptime Kuma", "uptime-kuma", "http://{ip}:3001"), ("🩺 Scrutiny", "scrutiny", "https://{ts}:9443"),
+        ("👨‍🍳 CyberChef", "cyberchef", "https://{ts}:7444"),
+        ("📡 NetAlertX", "netalertx", "https://{ts}:7449"),
+        ("📄 BentoPDF", "bentopdf", "https://{ts}:7445"),
+        ("🔄 ConvertX", "convertx", "https://{ts}:7446"),
+        ("✏️ Excalidraw", "excalidraw", "https://{ts}:7447"),
+        ("🔖 linkding", "linkding", "https://{ts}:7448"),
+        ("🗄 OMV (NAS)", "nginx", "http://{ip}"), ("🏠 Dashboard", "opi-dash", "https://{ts}:7443")]
+TOOLS = {"cyberchef": "Decode · encrypt · forensics",
+         "netalertx": "Who is on my network",
+         "bentopdf": "PDF tools",
+         "convertx": "File converter",
+         "excalidraw": "Whiteboard · diagrams",
+         "linkding": "Bookmarks"}
+LAB = [("gitea", "🍵 <b>Gitea</b> – my own GitHub"), ("grafana", "📊 <b>Grafana</b> – graphs &amp; alerts"),
+       ("prometheus", "🔥 <b>Prometheus</b> – collects the numbers"),
+       ("suricata", "🚨 <b>Suricata</b> – watches the network"), ("cowrie", "🍯 <b>Cowrie</b> – trap for hackers")]
+
+
+def ts_addr():
+    me = json.loads(sh("tailscale status --json") or "{}").get("Self") or {}
+    ip = next((i for i in me.get("TailscaleIPs") or [] if "." in i), "")
+    return (me.get("DNSName") or "").rstrip("."), ip
+
+
+def app_buttons(only=None):
+    ts, ip = ts_addr()
+    if not ts or not ip:
+        return None
+    b = [{"text": n, "url": u.format(ts=ts, ip=ip)} for n, c, u in APPS if only is None or c in only]
+    return {"inline_keyboard": [b[i:i + 2] for i in range(0, len(b), 2)]}
+
+
+def running():
+    return set(sh("docker ps --format '{{.Names}}'").split())
+
+
+def apps_text():
+    kb = app_buttons()
+    if not kb:
+        return "❌ Could not get the Tailscale address. Check in /services that Tailscale is on."
+    up = running()
+    down = [n for n, c, _ in APPS if c not in up and sh(f"systemctl is-active {c}") != "active"]
+    state_line = "🟢 All apps are running." if not down else "🔴 Not running: " + ", ".join(down)
+    return (f"🚀 <b>My apps</b>\n{state_line}\n\nTap a button to open an app. "
+            "Tailscale must be ON on this phone / laptop.\n\n"
+            "👤 Gitea user: <code>mahima</code>\n👤 Grafana user: <code>admin</code>\n"
+            "👤 linkding user: <code>mahima</code>\n"
+            "🔑 Passwords are in Vaultwarden once you save them there.\n\nSecurity lab details: /lab", kb)
+
+
+def lab_stats():
+    """IDS alerts and honeypot sessions of the last 24 h, from the lab's own Prometheus exporter."""
+    ip = sh("docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' seclab-exporter").split()
+    if not ip:
+        return None
+    with urllib.request.urlopen(f"http://{ip[0]}:9101/metrics", timeout=15) as r:
+        text = r.read().decode()
+
+    def total(metric):
+        return sum(int(float(l.rsplit(" ", 1)[1])) for l in text.splitlines()
+                   if l.startswith(metric + "{") and 'window="24h"' in l)
+    return {"ids": total("seclab_ids_alerts"), "pot": total("seclab_honeypot_sessions")}
+
+
+def lab_text():
+    up = running()
+    lines = ["🧪 <b>DevOps &amp; Security Lab</b>"]
+    lines += [f"{'🟢' if c in up else '🔴'} {label}" for c, label in LAB]
+    try:
+        st = lab_stats()
+    except Exception:
+        st = None
+    if st:
+        lines.append(f"\n<b>Last 24 hours</b>\n🚨 Network alerts: {st['ids']}\n🍯 Honeypot connections: {st['pot']}")
+    else:
+        lines.append("\n⚠️ Could not read the last 24 hours.")
+    lines.append("\n<b>Log in</b> (only these two have a login)\n"
+                 "👤 Gitea user: <code>mahima</code>\n👤 Grafana user: <code>admin</code>\n"
+                 "The other three run by themselves; Grafana shows their results.\n\nStart / stop: /services")
+    return "\n".join(lines), app_buttons({"gitea", "grafana"})
+
+
+def tools_text():
+    up = running()
+    rows = [(n, c) for n, c, _ in APPS if c in TOOLS]
+    return ("🧰 <b>Security, Design &amp; Study Tools</b>\n" + "\n".join(
+        f"{'🟢' if c in up else '🔴'} {n} – {TOOLS[c]}" for n, c in rows)
+        + "\n\nTailscale must be ON on this device.\nStart / stop: /services", app_buttons(set(TOOLS)))
+
+
+HANDLERS = {"/apps": apps_text, "/tools": tools_text, "/lab": lab_text, "/status": status_text, "/temp": temp_text, "/disk": disk_text,
             "/net": net_text, "/ports": ports_text, "/services": svc_list, "/ssh": ssh_menu,
             "/run": run_menu, "/stop": stop_menu, "/speedtest": speedtest_start,
             "/wifi": wifi_text, "/mem": mem_text, "/tailscale": tailscale_text,
@@ -509,7 +614,7 @@ def main():
     try:
         api("setMyCommands", commands=json.dumps([
             {"command": c[1:], "description": d} for c, d in [
-                ("/status", "Full system report"), ("/services", "Services on / off"),
+                ("/apps", "Open my apps (links)"), ("/lab", "Gitea, Grafana & security lab"), ("/tools", "Security, design & study tools"), ("/status", "Full system report"), ("/services", "Services on / off"),
                 ("/ports", "Open ports & firewall"), ("/net", "Hotspot data usage"), ("/speedtest", "Internet speed test"), ("/wifi", "Network & ISP now"), ("/mem", "RAM & swap"), ("/tailscale", "Tailscale devices"),
                 ("/run", "Run a saved command"), ("/stop", "Stop a running command"),
                 ("/ssh", "SSH on / off"), ("/temp", "Temperature"), ("/disk", "Storage usage"),

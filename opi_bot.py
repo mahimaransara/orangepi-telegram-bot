@@ -3,6 +3,12 @@ import os, re, json, time, html, signal, threading, subprocess, urllib.request, 
 import psutil
 import opi_shell
 import npu_find
+try:                                    # optional Claude AI add-on; the bot works without it
+    import ai_agent
+    import ai_vision
+    import ai_security
+except ImportError:
+    ai_agent = ai_vision = ai_security = None
 
 TOKEN = os.environ["BOT_TOKEN"]
 CHAT_ID = int(os.environ["CHAT_ID"])
@@ -14,7 +20,7 @@ TASK_TIMEOUT = 1800
 
 # ---- what the bot may control (edit these lists to add / remove) ----
 UNITS = {"ssh": "SSH", "smbd": "SMB (NAS)", "jellyfin": "Jellyfin",
-         "tailscaled": "Tailscale", "oled-dashboard": "OLED"}
+         "tailscaled": "Tailscale", "oled-dashboard": "OLED", "k3s": "k3s demo"}
 CONTAINERS = {"immich_server": "Immich", "adguardhome": "AdGuard",
               "uptime-kuma": "Uptime Kuma",
               "nextcloud": "Nextcloud", "vaultwarden": "Vaultwarden",
@@ -32,10 +38,11 @@ WARN = {
     "prometheus": "With Prometheus off, Grafana gets no new data.",
     "netalertx": "With NetAlertX off, new devices on the network are no longer recorded.",
     "suricata": "With Suricata off, network attacks are no longer detected.",
+    "k3s": "Keep k3s off when you are not showing the hello-opi demo: it uses about 450 MB of RAM. Turning it on takes 1-2 minutes. While it is off, a Gitea build fails at its deploy step.",
     "adguardhome": "With AdGuard off, websites may not load on devices that use Tailscale DNS.",
 }
 TASKS = {
-    "backup":  ("💾 Backup export now", "/usr/local/bin/opi-export.sh"),
+    "backup":  ("💾 Backup export now", "/usr/local/bin/opi-export.sh --full"),
     "updates": ("📦 Check updates", "apt-get update -qq && apt list --upgradable 2>/dev/null | tail -n +2"),
     "top":     ("📊 Top processes", "ps -eo pid,comm,%cpu,%mem --sort=-%cpu | head -n 11"),
     "ping":    ("🏓 Ping test", "ping -c 4 1.1.1.1"),
@@ -235,6 +242,12 @@ def unit_menu(kind, name):
     return text, {"inline_keyboard": [acts, [btn("⬅ Back", "svc")]]}
 
 
+def k3s_menu():
+    text, kb = unit_menu("s", "k3s")
+    ip = ts_addr()[1]
+    return text + (f"\n\nDemo site when on: http://{ip}:30080" if ip else ""), kb
+
+
 def ssh_menu():
     return unit_menu("s", "ssh")
 
@@ -313,10 +326,10 @@ def ask_confirm(action):
 def help_text():
     return ("🤖 <b>Commands</b>\n"
             "/apps – open any app (links)\n/lab – Gitea, Grafana &amp; security lab\n/tools – CyberChef, PDF, converter, whiteboard, bookmarks\n/status – full report\n/temp – temperature\n/disk – storage\n"
-            "/wifi – which network / ISP the board is on\n/mem – RAM &amp; swap\n/tailscale – devices online\n/net – hotspot data usage\n/speedtest – internet upload / download speed\n/ports – open ports &amp; firewall\n"
-            "/services – services on / off / restart\n/ssh – SSH on / off\n"
+            "/wifi – which network / ISP the board is on\n/mem – RAM &amp; swap\n/notes – Joplin notes sync\n/tailscale – devices online\n/net – hotspot data usage\n/speedtest – internet upload / download speed\n/ports – open ports &amp; firewall\n"
+            "/services – services on / off / restart\n/ssh – SSH on / off\n/k3s – hello-opi demo cluster on / off\n"
             "/run – run a saved command\n/stop – stop a running command\n"
-            "/reboot – restart the board\n/shutdown – turn the board off\n/help – this list")
+            "🧠 <b>AI</b>\n/ai – ask the AI about the server\n/ask – ask about my notes &amp; files\n/ainew – new AI chat\n/aicost – AI cost today\n/watch – AI watchdog status\n/report – AI health report now\n📷 send a photo / receipt / PDF – AI reads it &amp; saves a note\n/expenses – this month's receipts\n/security – AI security report now\n/secbaseline – accept current open ports as normal\n(or just type a question)\n\n/reboot – restart the board\n/shutdown – turn the board off\n/help – this list")
 
 
 # ---- /speedtest : internet (MiFi) speed, runs in a background thread ----
@@ -418,6 +431,39 @@ def mem_text():
             f"Swap {bar(sw.percent)} {sw.percent:4.0f}%  {sw.used/1e9:.1f}/{sw.total/1e9:.1f}G\n"
             f"Free (available): {vm.available/1e9:.1f}G</pre>"
             f"\n<b>Top RAM users</b>\n<pre>{esc(top)}</pre>{warn}")
+
+
+JOPLIN_DIR = ("/srv/dev-disk-by-uuid-<nvme-uuid>"
+              "/nextcloud/html/data/<nextcloud-user>/files/Joplin")
+
+
+def joplin_text():
+    if not os.path.isdir(JOPLIN_DIR):
+        return "❌ Could not find the Joplin folder in Nextcloud."
+    items = res = 0
+    size, last = 0, 0.0
+    for root, _, files in os.walk(JOPLIN_DIR):
+        for f in files:
+            fp = os.path.join(root, f)
+            try:
+                st = os.stat(fp)
+            except OSError:
+                continue
+            size += st.st_size
+            last = max(last, st.st_mtime)
+            if "/.resource" in root:
+                res += 1
+            elif f.endswith(".md"):
+                items += 1
+    up = sh("curl -s -o /dev/null -w %{http_code} http://127.0.0.1:8085/status.php", timeout=8).strip()
+    sync = "✅ on" if up == "200" else f"❌ off ({esc(up) or 'no answer'})"
+    when = time.strftime("%Y-%m-%d %H:%M", time.localtime(last)) if last else "not synced yet"
+    return ("📝 <b>Joplin notes</b>\n<pre>"
+            f"Sync server   {sync}\n"
+            f"Items         {items} (notes, notebooks, to-dos)\n"
+            f"Photos/files  {res}\n"
+            f"Size          {size/1e6:.1f} MB\n"
+            f"Last sync     {when}</pre>")
 
 
 def tailscale_text():
@@ -537,9 +583,9 @@ def tools_text():
 
 
 HANDLERS = {"/apps": apps_text, "/tools": tools_text, "/lab": lab_text, "/status": status_text, "/temp": temp_text, "/disk": disk_text,
-            "/net": net_text, "/ports": ports_text, "/services": svc_list, "/ssh": ssh_menu,
+            "/net": net_text, "/ports": ports_text, "/services": svc_list, "/ssh": ssh_menu, "/k3s": k3s_menu,
             "/run": run_menu, "/stop": stop_menu, "/speedtest": speedtest_start,
-            "/wifi": wifi_text, "/mem": mem_text, "/tailscale": tailscale_text,
+            "/wifi": wifi_text, "/mem": mem_text, "/notes": joplin_text, "/tailscale": tailscale_text,
             "/help": help_text, "/start": help_text,
             "/reboot": lambda: ask_confirm("reboot"),
             "/shutdown": lambda: ask_confirm("shutdown")}
@@ -600,7 +646,9 @@ def on_callback(cq, next_offset):
             return
         edit(f"⏳ <b>{label}</b> {act}...")
         cmd = ["systemctl", act, name] if kind == "s" else ["docker", act, name]
-        rc, out = run_list(cmd)
+        if name == "k3s":                       # also ends its containers / waits for the demo site
+            cmd = ["/usr/local/bin/k3s-lab", act]
+        rc, out = run_list(cmd, 240)
         result = "✅ Done" if rc == 0 else f"❌ Error\n<pre>{esc(out[-300:])}</pre>"
         text, kb = unit_menu(kind, name)
         edit(f"{result}\n\n{text}", kb)
@@ -615,13 +663,16 @@ def main():
         api("setMyCommands", commands=json.dumps([
             {"command": c[1:], "description": d} for c, d in [
                 ("/apps", "Open my apps (links)"), ("/lab", "Gitea, Grafana & security lab"), ("/tools", "Security, design & study tools"), ("/status", "Full system report"), ("/services", "Services on / off"),
-                ("/ports", "Open ports & firewall"), ("/net", "Hotspot data usage"), ("/speedtest", "Internet speed test"), ("/wifi", "Network & ISP now"), ("/mem", "RAM & swap"), ("/tailscale", "Tailscale devices"),
+                ("/ports", "Open ports & firewall"), ("/net", "Hotspot data usage"), ("/speedtest", "Internet speed test"), ("/wifi", "Network & ISP now"), ("/mem", "RAM & swap"), ("/notes", "Joplin notes sync"), ("/tailscale", "Tailscale devices"),
                 ("/run", "Run a saved command"), ("/stop", "Stop a running command"),
-                ("/ssh", "SSH on / off"), ("/temp", "Temperature"), ("/disk", "Storage usage"),
+                ("/ssh", "SSH on / off"), ("/k3s", "Demo cluster on / off"), ("/temp", "Temperature"), ("/disk", "Storage usage"),
                 ("/reboot", "Restart the board"), ("/shutdown", "Turn the board off"),
-                ("/find", "Find photos by object (NPU)"), ("/tags", "NPU photo tags"), ("/login", "Root shell login"), ("/logout", "Close root shell"), ("/help", "Command list")]]))
+                ("/find", "Find photos by object (NPU)"), ("/tags", "NPU photo tags"), ("/login", "Root shell login"), ("/logout", "Close root shell"), ("/ai", "Ask the AI (server)"), ("/ask", "Ask the AI (my notes)"), ("/ainew", "New AI chat"), ("/aicost", "AI cost today"), ("/watch", "AI watchdog status"), ("/report", "AI health report now"), ("/expenses", "Receipts this month"), ("/security", "AI security report"), ("/help", "Command list")]]))
     except Exception:
         pass
+    if ai_agent:
+        ai_security.start(api)
+        ai_agent.start(api)
     offset = None
     while True:
         try:
@@ -633,6 +684,8 @@ def main():
                 offset = u["update_id"] + 1
                 try:
                     if "callback_query" in u:
+                        if ai_agent and ai_agent.on_callback(u["callback_query"], api):
+                            continue
                         on_callback(u["callback_query"], offset)
                         continue
                     m = u.get("message") or {}
@@ -641,6 +694,12 @@ def main():
                     if npu_find.handle(m, send, api):
                         continue
                     if opi_shell.handle(m, send, api):
+                        continue
+                    if ai_security and ai_security.handle(m, api):
+                        continue
+                    if ai_vision and ai_vision.handle(m, api):
+                        continue
+                    if ai_agent and ai_agent.handle(m, send, api):
                         continue
                     words = (m.get("text") or "").split()
                     cmd = words[0].split("@")[0].lower() if words else ""

@@ -19,6 +19,9 @@ Runs as a systemd service on Debian 12 (Orange Pi build), Python 3 + `psutil`, n
 | `/mem`, `/temp`, `/disk`, `/ports` | RAM & swap, temperature, storage, listening ports + firewall |
 | `/tailscale` | Tailscale devices and their state |
 | `/reboot`, `/shutdown` | Asks for confirmation first (60 s window) |
+| `/notes` | Joplin notes sync state (set the Nextcloud user in `JOPLIN_DIR`) |
+| `/k3s` | Turn the hello-opi demo cluster on/off |
+| `/ai`, `/ask`, `/security` and other AI commands | Need an optional add-on that is not in this repo; they do nothing without it |
 | `/find`, `/tags` | Photo search using NPU object tags (see [orangepi-npu-photo-tagger](https://github.com/mahimaransara/orangepi-npu-photo-tagger)) |
 | `/login`, `/logout` | Root shell over Telegram (`opi_shell.py`) |
 
